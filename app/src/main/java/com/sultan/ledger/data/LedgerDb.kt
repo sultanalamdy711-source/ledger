@@ -1,0 +1,65 @@
+package com.sultan.ledger.data
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface LedgerDao {
+    @Query(
+        """
+        SELECT c.id AS id, c.name AS name, c.phone AS phone,
+               COALESCE(SUM(CASE WHEN t.isDebt = 1 THEN t.amount ELSE -t.amount END), 0) AS balance,
+               MAX(t.date) AS lastActivity
+        FROM customers c
+        LEFT JOIN transactions t ON t.customerId = c.id
+        GROUP BY c.id
+        ORDER BY c.name COLLATE NOCASE
+        """
+    )
+    fun observeSummaries(): Flow<List<CustomerSummary>>
+
+    @Query("SELECT * FROM customers WHERE id = :id")
+    fun observeCustomer(id: Long): Flow<Customer?>
+
+    @Query("SELECT * FROM transactions WHERE customerId = :id ORDER BY date DESC, id DESC")
+    fun observeTxns(id: Long): Flow<List<LedgerTxn>>
+
+    @Insert
+    suspend fun insertCustomer(customer: Customer): Long
+
+    @Insert
+    suspend fun insertTxn(txn: LedgerTxn): Long
+
+    @Delete
+    suspend fun deleteTxn(txn: LedgerTxn)
+
+    @Query("DELETE FROM customers WHERE id = :id")
+    suspend fun deleteCustomer(id: Long)
+}
+
+@Database(entities = [Customer::class, LedgerTxn::class], version = 1, exportSchema = false)
+abstract class LedgerDb : RoomDatabase() {
+    abstract fun dao(): LedgerDao
+
+    companion object {
+        @Volatile
+        private var instance: LedgerDb? = null
+
+        fun get(context: Context): LedgerDb {
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    LedgerDb::class.java,
+                    "ledger.db"
+                ).build().also { instance = it }
+            }
+        }
+    }
+}
