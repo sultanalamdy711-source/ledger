@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,12 +30,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,11 +51,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,15 +68,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sultan.ledger.LedgerViewModel
 import com.sultan.ledger.data.Customer
 import com.sultan.ledger.data.LedgerTxn
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val customerFlow = remember(id) { vm.customer(id) }
     val txnFlow = remember(id) { vm.txns(id) }
     val customer by customerFlow.collectAsStateWithLifecycle(initialValue = null)
@@ -80,6 +92,7 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
     var sheet by remember { mutableStateOf<Boolean?>(null) } // null = closed, true = debt, false = payment
     var showReminder by remember { mutableStateOf(false) }
     var confirmDeleteCustomer by remember { mutableStateOf(false) }
+    var showEdit by remember { mutableStateOf(false) }
     var txnToDelete by remember { mutableStateOf<LedgerTxn?>(null) }
 
     val balance = txns.sumOf { if (it.isDebt) it.amount else -it.amount }
@@ -100,10 +113,13 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
                 actions = {
                     if (phone.isNotBlank()) {
                         IconButton(onClick = {
-                            launch(context, Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + phone.trim())))
+                            safeStart(context, Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + phone.trim())))
                         }) {
                             Icon(Icons.Default.Call, contentDescription = "اتصال")
                         }
+                    }
+                    IconButton(onClick = { showEdit = true }) {
+                        Icon(Icons.Default.Edit, contentDescription = "تعديل العميل")
                     }
                     IconButton(onClick = { confirmDeleteCustomer = true }) {
                         Icon(Icons.Default.Delete, contentDescription = "حذف العميل")
@@ -166,19 +182,36 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
                     TxnRow(t, currency) { txnToDelete = t }
                 }
                 item {
-                    OutlinedButton(
-                        onClick = {
-                            if (c != null) {
-                                shareText(context, statementText(c, txns, balance, currency))
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("مشاركة كشف الحساب")
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (c != null) {
+                                    scope.launch {
+                                        val file = withContext(Dispatchers.IO) {
+                                            PdfExporter.createStatement(context, c, txns, balance, currency)
+                                        }
+                                        sharePdf(context, file)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("كشف PDF")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (c != null) {
+                                    shareText(context, statementText(c, txns, balance, currency))
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                        ) { Text("مشاركة نصية") }
                     }
                 }
             }
@@ -190,9 +223,22 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
             isDebt = isDebt,
             currency = currency,
             onDismiss = { sheet = null },
-            onSave = { amount, note ->
-                vm.addTxn(id, amount, isDebt, note)
+            onSave = { amount, note, date ->
+                vm.addTxn(id, amount, isDebt, note, date)
                 sheet = null
+            }
+        )
+    }
+
+    if (showEdit && c != null) {
+        CustomerDialog(
+            title = "تعديل العميل",
+            initialName = c.name,
+            initialPhone = c.phone,
+            onDismiss = { showEdit = false },
+            onSave = { newName, newPhone ->
+                showEdit = false
+                vm.updateCustomer(id, newName, newPhone)
             }
         )
     }
@@ -207,7 +253,7 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
                 TextButton(onClick = {
                     showReminder = false
                     val number = whatsappNumber(phone, countryCode)
-                    launch(
+                    safeStart(
                         context,
                         Intent(
                             Intent.ACTION_VIEW,
@@ -222,7 +268,7 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
                         showReminder = false
                         val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + phone.trim()))
                         intent.putExtra("sms_body", message)
-                        launch(context, intent)
+                        safeStart(context, intent)
                     }) { Text("رسالة نصية") }
                     TextButton(onClick = { showReminder = false }) { Text("إلغاء") }
                 }
@@ -338,11 +384,13 @@ private fun TxnSheet(
     isDebt: Boolean,
     currency: String,
     onDismiss: () -> Unit,
-    onSave: (Long, String) -> Unit
+    onSave: (Long, String, Long) -> Unit
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var amountText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
+    var dateMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var showPicker by remember { mutableStateOf(false) }
     val amount = amountText.toLongOrNull() ?: 0L
 
     ModalBottomSheet(
@@ -386,9 +434,14 @@ private fun TxnSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
-            Text("التاريخ: " + formatDate(System.currentTimeMillis()), color = Dim, fontSize = 14.sp)
+            Text(
+                "التاريخ: " + formatDate(dateMillis) + "   (اضغط للتغيير)",
+                color = Emerald,
+                fontSize = 14.sp,
+                modifier = Modifier.clickable { showPicker = true }
+            )
             Button(
-                onClick = { onSave(amount, note) },
+                onClick = { onSave(amount, note, dateMillis) },
                 enabled = amount > 0,
                 colors = ButtonDefaults.buttonColors(containerColor = Emerald),
                 modifier = Modifier
@@ -397,9 +450,28 @@ private fun TxnSheet(
             ) { Text("حفظ", fontWeight = FontWeight.Bold) }
         }
     }
+
+    if (showPicker) {
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = toUtcMidnight(dateMillis))
+        DatePickerDialog(
+            onDismissRequest = { showPicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    val picked = pickerState.selectedDateMillis
+                    if (picked != null) {
+                        dateMillis = fromUtcMidnightToLocalNoon(picked)
+                    }
+                    showPicker = false
+                }) { Text("تم") }
+            },
+            dismissButton = { TextButton(onClick = { showPicker = false }) { Text("إلغاء") } }
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
 }
 
-private fun launch(context: Context, intent: Intent) {
+private fun safeStart(context: Context, intent: Intent) {
     try {
         context.startActivity(intent)
     } catch (e: ActivityNotFoundException) {
@@ -411,7 +483,16 @@ private fun shareText(context: Context, text: String) {
     val send = Intent(Intent.ACTION_SEND)
     send.type = "text/plain"
     send.putExtra(Intent.EXTRA_TEXT, text)
-    launch(context, Intent.createChooser(send, "مشاركة كشف الحساب"))
+    safeStart(context, Intent.createChooser(send, "مشاركة كشف الحساب"))
+}
+
+private fun sharePdf(context: Context, file: java.io.File) {
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+    val send = Intent(Intent.ACTION_SEND)
+    send.type = "application/pdf"
+    send.putExtra(Intent.EXTRA_STREAM, uri)
+    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    safeStart(context, Intent.createChooser(send, "مشاركة كشف الحساب"))
 }
 
 private fun reminderText(name: String, balance: Long, currency: String): String =

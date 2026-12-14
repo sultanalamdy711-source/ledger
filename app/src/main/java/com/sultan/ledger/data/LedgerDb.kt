@@ -5,6 +5,7 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Delete
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -30,6 +31,27 @@ interface LedgerDao {
 
     @Query("SELECT * FROM transactions WHERE customerId = :id ORDER BY date DESC, id DESC")
     fun observeTxns(id: Long): Flow<List<LedgerTxn>>
+
+    @Query("SELECT * FROM transactions ORDER BY date DESC")
+    fun observeAllTxns(): Flow<List<LedgerTxn>>
+
+    @Query("SELECT * FROM customers")
+    suspend fun allCustomers(): List<Customer>
+
+    @Query("SELECT * FROM transactions")
+    suspend fun allTxns(): List<LedgerTxn>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCustomers(list: List<Customer>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTxns(list: List<LedgerTxn>)
+
+    @Query("DELETE FROM customers")
+    suspend fun clearCustomers()
+
+    @Query("UPDATE customers SET name = :name, phone = :phone WHERE id = :id")
+    suspend fun updateCustomerInfo(id: Long, name: String, phone: String)
 
     @Insert
     suspend fun insertCustomer(customer: Customer): Long

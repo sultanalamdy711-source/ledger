@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,19 +15,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
@@ -67,13 +72,13 @@ import com.sultan.ledger.data.CustomerSummary
 fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
     val list by vm.summaries.collectAsStateWithLifecycle()
     val currency by vm.currency.collectAsStateWithLifecycle()
-    val countryCode by vm.countryCode.collectAsStateWithLifecycle()
 
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableIntStateOf(0) }
     var showAdd by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
+    var sort by rememberSaveable { mutableIntStateOf(0) }
+    var menuOpen by remember { mutableStateOf(false) }
 
     val now = System.currentTimeMillis()
     val overdueMs = 30L * 86_400_000L
@@ -89,15 +94,23 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
             val okFilter = when (filter) {
                 1 -> c.balance > 0
                 2 -> isOverdue(c)
+                3 -> c.balance == 0L
                 else -> true
             }
             val q = query.trim()
             okFilter && (q.isEmpty() || c.name.contains(q, ignoreCase = true) || c.phone.contains(q))
         }
-        .sortedByDescending { it.balance }
+        .let { filtered ->
+            when (sort) {
+                1 -> filtered.sortedBy { it.name.lowercase() }
+                2 -> filtered.sortedByDescending { it.lastActivity ?: 0L }
+                else -> filtered.sortedByDescending { it.balance }
+            }
+        }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0.dp, 0.dp, 0.dp, 0.dp),
         topBar = {
             TopAppBar(
                 title = {
@@ -130,8 +143,21 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
                             contentDescription = "بحث"
                         )
                     }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "الإعدادات")
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "ترتيب")
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            listOf("الأعلى دينًا", "الاسم", "الأحدث حركة").forEachIndexed { index, label ->
+                                DropdownMenuItem(
+                                    text = { Text(if (sort == index) "$label  ✓" else label) },
+                                    onClick = {
+                                        sort = index
+                                        menuOpen = false
+                                    }
+                                )
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -168,7 +194,10 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
     }
 
     if (showAdd) {
-        AddCustomerDialog(
+        CustomerDialog(
+            title = "عميل جديد",
+            initialName = "",
+            initialPhone = "",
             onDismiss = { showAdd = false },
             onSave = { name, phone ->
                 showAdd = false
@@ -177,17 +206,6 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
         )
     }
 
-    if (showSettings) {
-        SettingsDialog(
-            currency = currency,
-            countryCode = countryCode,
-            onDismiss = { showSettings = false },
-            onSave = { cur, cc ->
-                showSettings = false
-                vm.saveSettings(cur, cc)
-            }
-        )
-    }
 }
 
 @Composable
@@ -229,8 +247,11 @@ private fun StatBox(label: String, value: String, modifier: Modifier) {
 
 @Composable
 private fun FilterRow(selected: Int, onSelect: (Int) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("الكل", "عليهم ديون", "متأخرون").forEachIndexed { index, label ->
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        listOf("الكل", "عليهم ديون", "متأخرون", "مسددون").forEachIndexed { index, label ->
             FilterChip(
                 selected = selected == index,
                 onClick = { onSelect(index) },
@@ -333,12 +354,18 @@ fun BalanceText(balance: Long, currency: String) {
 }
 
 @Composable
-private fun AddCustomerDialog(onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var phone by remember { mutableStateOf("") }
+fun CustomerDialog(
+    title: String,
+    initialName: String,
+    initialPhone: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit
+) {
+    var name by remember { mutableStateOf(initialName) }
+    var phone by remember { mutableStateOf(initialPhone) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("عميل جديد") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -361,40 +388,6 @@ private fun AddCustomerDialog(onDismiss: () -> Unit, onSave: (String, String) ->
                 Text("حفظ")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
-}
-
-@Composable
-private fun SettingsDialog(
-    currency: String,
-    countryCode: String,
-    onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit
-) {
-    var cur by remember { mutableStateOf(currency) }
-    var cc by remember { mutableStateOf(countryCode) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("الإعدادات") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = cur,
-                    onValueChange = { cur = it },
-                    label = { Text("رمز العملة") },
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = cc,
-                    onValueChange = { cc = normalizeDigits(it) },
-                    label = { Text("مفتاح الدولة (للواتساب)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                )
-            }
-        },
-        confirmButton = { TextButton(onClick = { onSave(cur, cc) }) { Text("حفظ") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
 }
