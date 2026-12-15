@@ -31,7 +31,8 @@ data class LedgerTxn(
     val amount: Long,        // always positive
     val isDebt: Boolean,     // true = debt (customer owes), false = payment
     val note: String = "",
-    val date: Long = System.currentTimeMillis()
+    val date: Long = System.currentTimeMillis(),
+    val dueDate: Long? = null   // optional, for debts only
 )
 
 data class CustomerSummary(

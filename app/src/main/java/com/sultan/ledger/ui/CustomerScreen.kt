@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +40,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DatePicker
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -55,6 +59,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sultan.ledger.LedgerViewModel
 import com.sultan.ledger.data.Customer
 import com.sultan.ledger.data.LedgerTxn
+import com.sultan.ledger.data.startOfToday
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,12 +94,15 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
     val txns by txnFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val currency by vm.currency.collectAsStateWithLifecycle()
     val countryCode by vm.countryCode.collectAsStateWithLifecycle()
+    val shopName by vm.shopName.collectAsStateWithLifecycle()
+    val dueMap by vm.dueInfo.collectAsStateWithLifecycle()
 
     var sheet by remember { mutableStateOf<Boolean?>(null) } // null = closed, true = debt, false = payment
     var showReminder by remember { mutableStateOf(false) }
     var confirmDeleteCustomer by remember { mutableStateOf(false) }
     var showEdit by remember { mutableStateOf(false) }
     var txnToDelete by remember { mutableStateOf<LedgerTxn?>(null) }
+    var receiptFor by remember { mutableStateOf<LedgerTxn?>(null) }
 
     val balance = txns.sumOf { if (it.isDebt) it.amount else -it.amount }
     val c = customer
@@ -140,6 +149,8 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
         ) {
             item {
                 BalanceCard(
+                    dueText = dueLabel(dueMap[id], balance, startOfToday()),
+                    overdue = (dueMap[id]?.overdueAmount ?: 0L) > 0,
                     balance = balance,
                     currency = currency,
                     canRemind = balance > 0 && phone.isNotBlank(),
@@ -179,7 +190,12 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
             } else {
                 item { Text("الحركات", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
                 items(txns, key = { it.id }) { t ->
-                    TxnRow(t, currency) { txnToDelete = t }
+                    TxnRow(
+                        t = t,
+                        currency = currency,
+                        onDelete = { txnToDelete = t },
+                        onReceipt = if (t.isDebt) null else ({ receiptFor = t })
+                    )
                 }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -188,7 +204,7 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
                                 if (c != null) {
                                     scope.launch {
                                         val file = withContext(Dispatchers.IO) {
-                                            PdfExporter.createStatement(context, c, txns, balance, currency)
+                                            PdfExporter.createStatement(context, c, txns, balance, currency, shopName)
                                         }
                                         sharePdf(context, file)
                                     }
@@ -223,10 +239,40 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
             isDebt = isDebt,
             currency = currency,
             onDismiss = { sheet = null },
-            onSave = { amount, note, date ->
-                vm.addTxn(id, amount, isDebt, note, date)
+            onSave = { amount, note, date, dueDate ->
+                vm.addTxn(id, amount, isDebt, note, date, dueDate) { saved ->
+                    if (!saved.isDebt) {
+                        receiptFor = saved
+                    }
+                }
                 sheet = null
             }
+        )
+    }
+
+    receiptFor?.let { t ->
+        AlertDialog(
+            onDismissRequest = { receiptFor = null },
+            title = { Text("سند قبض") },
+            text = { Text("دفعة بمبلغ " + formatMoney(t.amount, currency) + ". هل تريد إنشاء سند قبض ومشاركته مع العميل؟") },
+            confirmButton = {
+                TextButton(onClick = {
+                    receiptFor = null
+                    if (c != null) {
+                        scope.launch {
+                            val all = if (txns.any { it.id == t.id }) txns else txns + t
+                            val after = all
+                                .filter { it.date < t.date || (it.date == t.date && it.id <= t.id) }
+                                .sumOf { if (it.isDebt) it.amount else -it.amount }
+                            val file = withContext(Dispatchers.IO) {
+                                PdfExporter.createReceipt(context, c, t, after, currency, shopName)
+                            }
+                            sharePdf(context, file)
+                        }
+                    }
+                }) { Text("مشاركة السند") }
+            },
+            dismissButton = { TextButton(onClick = { receiptFor = null }) { Text("لاحقًا") } }
         )
     }
 
@@ -309,7 +355,14 @@ fun CustomerScreen(vm: LedgerViewModel, id: Long, onBack: () -> Unit) {
 }
 
 @Composable
-private fun BalanceCard(balance: Long, currency: String, canRemind: Boolean, onRemind: () -> Unit) {
+private fun BalanceCard(
+    dueText: String?,
+    overdue: Boolean,
+    balance: Long,
+    currency: String,
+    canRemind: Boolean,
+    onRemind: () -> Unit
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.White),
         shape = RoundedCornerShape(20.dp),
@@ -333,6 +386,15 @@ private fun BalanceCard(balance: Long, currency: String, canRemind: Boolean, onR
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
             )
+            if (dueText != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    dueText,
+                    color = if (overdue) DebtRed else Color(0xFFB45309),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
             if (canRemind) {
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(onClick = onRemind) { Text("إرسال تذكير") }
@@ -342,7 +404,12 @@ private fun BalanceCard(balance: Long, currency: String, canRemind: Boolean, onR
 }
 
 @Composable
-private fun TxnRow(t: LedgerTxn, currency: String, onDelete: () -> Unit) {
+private fun TxnRow(
+    t: LedgerTxn,
+    currency: String,
+    onDelete: () -> Unit,
+    onReceipt: (() -> Unit)?
+) {
     val color = if (t.isDebt) DebtRed else PaidGreen
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -369,8 +436,17 @@ private fun TxnRow(t: LedgerTxn, currency: String, onDelete: () -> Unit) {
                     fontSize = 15.sp
                 )
                 Text(formatDate(t.date), color = Dim, fontSize = 12.sp)
+                val due = t.dueDate
+                if (t.isDebt && due != null) {
+                    Text("يستحق " + formatDate(due), color = Color(0xFFB45309), fontSize = 12.sp)
+                }
             }
             Text(formatMoney(t.amount, currency), color = color, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            if (onReceipt != null) {
+                IconButton(onClick = onReceipt) {
+                    Icon(Icons.Default.Share, contentDescription = "سند قبض", tint = Emerald)
+                }
+            }
             IconButton(onClick = onDelete) {
                 Icon(Icons.Default.Delete, contentDescription = "حذف", tint = Dim)
             }
@@ -384,13 +460,22 @@ private fun TxnSheet(
     isDebt: Boolean,
     currency: String,
     onDismiss: () -> Unit,
-    onSave: (Long, String, Long) -> Unit
+    onSave: (Long, String, Long, Long?) -> Unit
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var amountText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var dateMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var showPicker by remember { mutableStateOf(false) }
+    var picker by remember { mutableIntStateOf(0) } // 0 = closed, 1 = transaction date, 2 = due date
+    var dueChoice by remember { mutableIntStateOf(0) } // 0 none, 1 week, 2 two weeks, 3 month, 4 custom
+    var customDue by remember { mutableLongStateOf(0L) }
+    val dueDate: Long? = when (dueChoice) {
+        1 -> addDays(dateMillis, 7)
+        2 -> addDays(dateMillis, 14)
+        3 -> addDays(dateMillis, 30)
+        4 -> customDue
+        else -> null
+    }
     val amount = amountText.toLongOrNull() ?: 0L
 
     ModalBottomSheet(
@@ -438,10 +523,42 @@ private fun TxnSheet(
                 "التاريخ: " + formatDate(dateMillis) + "   (اضغط للتغيير)",
                 color = Emerald,
                 fontSize = 14.sp,
-                modifier = Modifier.clickable { showPicker = true }
+                modifier = Modifier.clickable { picker = 1 }
             )
+            if (isDebt) {
+                Text("تاريخ الاستحقاق (اختياري)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val labels = listOf(
+                        "بدون",
+                        "بعد أسبوع",
+                        "بعد أسبوعين",
+                        "بعد شهر",
+                        if (dueChoice == 4) formatDate(customDue) else "تاريخ محدد"
+                    )
+                    labels.forEachIndexed { index, label ->
+                        FilterChip(
+                            selected = dueChoice == index,
+                            onClick = {
+                                if (index == 4) {
+                                    picker = 2
+                                } else {
+                                    dueChoice = index
+                                }
+                            },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Emerald,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                    }
+                }
+            }
             Button(
-                onClick = { onSave(amount, note, dateMillis) },
+                onClick = { onSave(amount, note, dateMillis, dueDate) },
                 enabled = amount > 0,
                 colors = ButtonDefaults.buttonColors(containerColor = Emerald),
                 modifier = Modifier
@@ -451,20 +568,27 @@ private fun TxnSheet(
         }
     }
 
-    if (showPicker) {
-        val pickerState = rememberDatePickerState(initialSelectedDateMillis = toUtcMidnight(dateMillis))
+    if (picker != 0) {
+        val initial = if (picker == 1) dateMillis else (if (customDue > 0L) customDue else addDays(dateMillis, 7))
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = toUtcMidnight(initial))
         DatePickerDialog(
-            onDismissRequest = { showPicker = false },
+            onDismissRequest = { picker = 0 },
             confirmButton = {
                 TextButton(onClick = {
                     val picked = pickerState.selectedDateMillis
                     if (picked != null) {
-                        dateMillis = fromUtcMidnightToLocalNoon(picked)
+                        val local = fromUtcMidnightToLocalNoon(picked)
+                        if (picker == 1) {
+                            dateMillis = local
+                        } else {
+                            customDue = local
+                            dueChoice = 4
+                        }
                     }
-                    showPicker = false
+                    picker = 0
                 }) { Text("تم") }
             },
-            dismissButton = { TextButton(onClick = { showPicker = false }) { Text("إلغاء") } }
+            dismissButton = { TextButton(onClick = { picker = 0 }) { Text("إلغاء") } }
         ) {
             DatePicker(state = pickerState)
         }

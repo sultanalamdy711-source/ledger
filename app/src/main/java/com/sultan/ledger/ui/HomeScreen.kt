@@ -66,12 +66,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sultan.ledger.LedgerViewModel
 import com.sultan.ledger.data.CustomerSummary
+import com.sultan.ledger.data.startOfToday
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
     val list by vm.summaries.collectAsStateWithLifecycle()
     val currency by vm.currency.collectAsStateWithLifecycle()
+    val due by vm.dueInfo.collectAsStateWithLifecycle()
 
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -82,9 +84,16 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
 
     val now = System.currentTimeMillis()
     val overdueMs = 30L * 86_400_000L
+    val today = startOfToday()
+    // Overdue: an unpaid debt is past its due date; without due dates, 30 days of inactivity
     val isOverdue: (CustomerSummary) -> Boolean = { c ->
-        val last = c.lastActivity
-        c.balance > 0 && last != null && now - last > overdueMs
+        val info = due[c.id]
+        if (info != null && info.nextDue != null) {
+            info.overdueAmount > 0
+        } else {
+            val last = c.lastActivity
+            c.balance > 0 && last != null && now - last > overdueMs
+        }
     }
 
     val total = list.filter { it.balance > 0 }.sumOf { it.balance }
@@ -188,7 +197,7 @@ fun HomeScreen(vm: LedgerViewModel, onOpen: (Long) -> Unit) {
                 item { EmptyState(list.isEmpty()) }
             }
             items(shown, key = { it.id }) { c ->
-                CustomerRow(c, currency) { onOpen(c.id) }
+                CustomerRow(c, currency, dueLabel(due[c.id], c.balance, today), isOverdue(c)) { onOpen(c.id) }
             }
         }
     }
@@ -288,7 +297,13 @@ private fun EmptyState(noCustomers: Boolean) {
 }
 
 @Composable
-private fun CustomerRow(c: CustomerSummary, currency: String, onClick: () -> Unit) {
+private fun CustomerRow(
+    c: CustomerSummary,
+    currency: String,
+    dueText: String?,
+    overdue: Boolean,
+    onClick: () -> Unit
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.White),
         shape = RoundedCornerShape(16.dp),
@@ -308,7 +323,16 @@ private fun CustomerRow(c: CustomerSummary, currency: String, onClick: () -> Uni
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(daysAgoText(c.lastActivity), color = Dim, fontSize = 12.sp)
+                if (dueText != null) {
+                    Text(
+                        dueText,
+                        color = if (overdue) DebtRed else Color(0xFFB45309),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Text(daysAgoText(c.lastActivity), color = Dim, fontSize = 12.sp)
+                }
             }
             BalanceText(c.balance, currency)
         }

@@ -9,6 +9,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -66,7 +68,13 @@ interface LedgerDao {
     suspend fun deleteCustomer(id: Long)
 }
 
-@Database(entities = [Customer::class, LedgerTxn::class], version = 1, exportSchema = false)
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE transactions ADD COLUMN dueDate INTEGER")
+    }
+}
+
+@Database(entities = [Customer::class, LedgerTxn::class], version = 2, exportSchema = false)
 abstract class LedgerDb : RoomDatabase() {
     abstract fun dao(): LedgerDao
 
@@ -80,7 +88,7 @@ abstract class LedgerDb : RoomDatabase() {
                     context.applicationContext,
                     LedgerDb::class.java,
                     "ledger.db"
-                ).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
             }
         }
     }

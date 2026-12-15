@@ -6,6 +6,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import com.sultan.ledger.data.Customer
 import com.sultan.ledger.data.CustomerSummary
+import com.sultan.ledger.data.DueInfo
+import com.sultan.ledger.data.computeDue
+import com.sultan.ledger.data.startOfToday
 import com.sultan.ledger.data.LedgerDb
 import com.sultan.ledger.data.LedgerTxn
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,6 +33,42 @@ class LedgerViewModel(app: Application) : AndroidViewModel(app) {
 
     val allTxns: StateFlow<List<LedgerTxn>> = dao.observeAllTxns()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // customerId -> due information (oldest unpaid due date, overdue amount)
+    val dueInfo: StateFlow<Map<Long, DueInfo>> = allTxns
+        .map { list ->
+            val today = startOfToday()
+            list.groupBy { it.customerId }.mapValues { entry -> computeDue(entry.value, today) }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    private val _shopName = MutableStateFlow(prefs.getString("shop", "") ?: "")
+    val shopName: StateFlow<String> = _shopName
+
+    private val _notifyEnabled = MutableStateFlow(prefs.getBoolean("notify", false))
+    val notifyEnabled: StateFlow<Boolean> = _notifyEnabled
+
+    init {
+        if (_notifyEnabled.value) {
+            DueScheduler.schedule(app, false)
+        }
+    }
+
+    fun saveShopName(name: String) {
+        val n = name.trim()
+        prefs.edit().putString("shop", n).apply()
+        _shopName.value = n
+    }
+
+    fun setNotify(enabled: Boolean) {
+        prefs.edit().putBoolean("notify", enabled).apply()
+        _notifyEnabled.value = enabled
+        if (enabled) {
+            DueScheduler.schedule(getApplication(), true)
+        } else {
+            DueScheduler.cancel(getApplication())
+        }
+    }
 
     private val _currency = MutableStateFlow(prefs.getString("currency", "ر.ي") ?: "ر.ي")
     val currency: StateFlow<String> = _currency
@@ -59,17 +99,26 @@ class LedgerViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { dao.updateCustomerInfo(id, name.trim(), phone.trim()) }
     }
 
-    fun addTxn(customerId: Long, amount: Long, isDebt: Boolean, note: String, date: Long) {
+    fun addTxn(
+        customerId: Long,
+        amount: Long,
+        isDebt: Boolean,
+        note: String,
+        date: Long,
+        dueDate: Long?,
+        onSaved: (LedgerTxn) -> Unit = {}
+    ) {
         viewModelScope.launch {
-            dao.insertTxn(
-                LedgerTxn(
-                    customerId = customerId,
-                    amount = amount,
-                    isDebt = isDebt,
-                    note = note.trim(),
-                    date = date
-                )
+            val txn = LedgerTxn(
+                customerId = customerId,
+                amount = amount,
+                isDebt = isDebt,
+                note = note.trim(),
+                date = date,
+                dueDate = if (isDebt) dueDate else null
             )
+            val id = dao.insertTxn(txn)
+            onSaved(txn.copy(id = id))
         }
     }
 
@@ -102,6 +151,10 @@ class LedgerViewModel(app: Application) : AndroidViewModel(app) {
             o.put("isDebt", t.isDebt)
             o.put("note", t.note)
             o.put("date", t.date)
+            val due = t.dueDate
+            if (due != null) {
+                o.put("dueDate", due)
+            }
             txns.put(o)
         }
         val root = JSONObject()
@@ -142,7 +195,8 @@ class LedgerViewModel(app: Application) : AndroidViewModel(app) {
                         amount = o.getLong("amount"),
                         isDebt = o.getBoolean("isDebt"),
                         note = o.optString("note", ""),
-                        date = o.getLong("date")
+                        date = o.getLong("date"),
+                        dueDate = if (o.has("dueDate") && !o.isNull("dueDate")) o.getLong("dueDate") else null
                     )
                 )
             }

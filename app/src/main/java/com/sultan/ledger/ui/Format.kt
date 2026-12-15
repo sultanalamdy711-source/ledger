@@ -1,5 +1,6 @@
 package com.sultan.ledger.ui
 
+import com.sultan.ledger.data.DueInfo
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -76,3 +77,21 @@ fun monthTitle(offset: Int): String =
 
 fun monthShort(offset: Int): String =
     SimpleDateFormat("MMM", Locale("ar")).format(Date(monthStart(offset)))
+
+fun addDays(ts: Long, days: Int): Long {
+    val cal = Calendar.getInstance()
+    cal.timeInMillis = ts
+    cal.add(Calendar.DAY_OF_YEAR, days)
+    return cal.timeInMillis
+}
+
+// "متأخر 3 يوم" / "يستحق اليوم" / "يستحق 2026/12/20", or null when there is nothing due
+fun dueLabel(info: DueInfo?, balance: Long, todayStart: Long): String? {
+    if (balance <= 0 || info == null) return null
+    val due = info.nextDue ?: return null
+    return when {
+        due < todayStart -> "متأخر " + ((todayStart - due) / 86_400_000L + 1) + " يوم"
+        due < todayStart + 86_400_000L -> "يستحق اليوم"
+        else -> "يستحق " + formatDate(due)
+    }
+}

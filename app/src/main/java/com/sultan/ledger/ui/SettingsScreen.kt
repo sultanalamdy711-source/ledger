@@ -1,10 +1,14 @@
 package com.sultan.ledger.ui
 
+import android.Manifest
 import android.net.Uri
+import android.os.Build
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,6 +29,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -43,7 +50,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.sultan.ledger.AppLock
 import com.sultan.ledger.LedgerViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,7 +60,7 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(vm: LedgerViewModel) {
+fun SettingsScreen(vm: LedgerViewModel, lock: AppLock, onSecurityChanged: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currency by vm.currency.collectAsStateWithLifecycle()
@@ -60,6 +69,26 @@ fun SettingsScreen(vm: LedgerViewModel) {
     var cur by remember(currency) { mutableStateOf(currency) }
     var cc by remember(countryCode) { mutableStateOf(countryCode) }
     var pendingRestore by remember { mutableStateOf<Uri?>(null) }
+
+    val shopName by vm.shopName.collectAsStateWithLifecycle()
+    val notifyEnabled by vm.notifyEnabled.collectAsStateWithLifecycle()
+    var shop by remember(shopName) { mutableStateOf(shopName) }
+
+    var lockOn by remember { mutableStateOf(lock.isEnabled()) }
+    var bioOn by remember { mutableStateOf(lock.biometricEnabled()) }
+    // null = no PIN screen; otherwise which flow is running
+    var pinFlow by remember { mutableStateOf<String?>(null) }
+    val bioAvailable = remember { canUseBiometric(context) }
+
+    val notifyPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            vm.setNotify(true)
+        } else {
+            Toast.makeText(context, "لم يُسمح بالإشعارات", Toast.LENGTH_LONG).show()
+        }
+    }
 
     val backupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -138,6 +167,68 @@ fun SettingsScreen(vm: LedgerViewModel) {
                 ) { Text("حفظ") }
             }
 
+            SettingsCard("المحل") {
+                OutlinedTextField(
+                    value = shop,
+                    onValueChange = { shop = it },
+                    label = { Text("اسم المحل (يظهر في الكشف والسند)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = {
+                        vm.saveShopName(shop)
+                        Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("حفظ الاسم") }
+            }
+
+            SettingsCard("الأمان") {
+                SwitchRow("قفل التطبيق برمز", lockOn) { wantOn ->
+                    pinFlow = if (wantOn) "setup" else "disable"
+                }
+                if (lockOn) {
+                    OutlinedButton(
+                        onClick = { pinFlow = "change_verify" },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("تغيير الرمز") }
+                    if (bioAvailable) {
+                        SwitchRow("الفتح بالبصمة", bioOn) { on ->
+                            lock.setBiometric(on)
+                            bioOn = on
+                        }
+                    }
+                    Text(
+                        "عند تفعيل القفل تُمنع لقطات الشاشة، ويُقفل التطبيق تلقائيًا بعد الخروج منه.",
+                        color = Dim,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            SettingsCard("التنبيهات") {
+                SwitchRow("تنبيه يومي بالمستحقات (9 صباحًا)", notifyEnabled) { on ->
+                    if (on) {
+                        val needsPermission = Build.VERSION.SDK_INT >= 33 &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                        if (needsPermission) {
+                            notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            vm.setNotify(true)
+                        }
+                    } else {
+                        vm.setNotify(false)
+                    }
+                }
+                Text(
+                    "يُرسل إشعارًا بعدد من يستحق سداده اليوم والمتأخرين، بدون ذكر الأسماء.",
+                    color = Dim,
+                    fontSize = 12.sp
+                )
+            }
+
             SettingsCard("النسخ الاحتياطي") {
                 Text(
                     "احفظ نسخة من كل بياناتك في ملف تختار مكانه (الجوال أو Drive). عند الاستعادة تُستبدل البيانات الحالية.",
@@ -157,12 +248,52 @@ fun SettingsScreen(vm: LedgerViewModel) {
 
             Spacer(Modifier.height(4.dp))
             Text(
-                "دفتر الديون  ·  الإصدار 0.2",
+                "دفتر الديون  ·  الإصدار 0.3",
                 color = Dim,
                 fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth()
             )
         }
+    }
+
+    when (pinFlow) {
+        "setup" -> PinDialog(
+            mode = PinMode.SETUP,
+            lock = lock,
+            onDone = {
+                pinFlow = null
+                lockOn = true
+                onSecurityChanged()
+            },
+            onCancel = { pinFlow = null }
+        )
+        "disable" -> PinDialog(
+            mode = PinMode.VERIFY,
+            lock = lock,
+            onDone = {
+                lock.disable()
+                pinFlow = null
+                lockOn = false
+                bioOn = false
+                onSecurityChanged()
+            },
+            onCancel = { pinFlow = null }
+        )
+        "change_verify" -> PinDialog(
+            mode = PinMode.VERIFY,
+            lock = lock,
+            onDone = { pinFlow = "change_setup" },
+            onCancel = { pinFlow = null }
+        )
+        "change_setup" -> PinDialog(
+            mode = PinMode.SETUP,
+            lock = lock,
+            onDone = {
+                pinFlow = null
+                onSecurityChanged()
+            },
+            onCancel = { pinFlow = null }
+        )
     }
 
     pendingRestore?.let { uri ->
@@ -193,6 +324,21 @@ fun SettingsScreen(vm: LedgerViewModel) {
                 }) { Text("استعادة", color = DebtRed) }
             },
             dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("إلغاء") } }
+        )
+    }
+}
+
+@Composable
+private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, modifier = Modifier.weight(1f), fontSize = 15.sp)
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = Emerald)
         )
     }
 }
